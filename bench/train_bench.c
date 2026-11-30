@@ -289,6 +289,36 @@ int main(int argc, char** argv) {
         if (!sft_data) bm_destroy_tokenizer(tok);
     }
     if (sft_data && !tok) { fprintf(stderr, "SFT tokenizer failed\n"); return 1; }
+
+    int sft_cache_n = 0;
+    int* sft_cache_in = NULL;
+    int* sft_cache_tgt = NULL;
+    uint8_t* sft_cache_attn = NULL;
+    uint8_t* sft_cache_loss = NULL;
+    uint8_t* sft_cache_ok = NULL;
+    if (sft_data) {
+        sft_cache_n = sft_ds.n;
+        size_t n = (size_t)sft_cache_n * (size_t)seq_len;
+        sft_cache_in = malloc(n * sizeof(int));
+        sft_cache_tgt = malloc(n * sizeof(int));
+        sft_cache_attn = malloc(n);
+        sft_cache_loss = malloc(n);
+        sft_cache_ok = malloc((size_t)sft_cache_n);
+        if (!sft_cache_in || !sft_cache_tgt || !sft_cache_attn || !sft_cache_loss || !sft_cache_ok) {
+            fprintf(stderr, "SFT cache allocation failed\n");
+            return 1;
+        }
+        int cached = 0;
+        for (int i = 0; i < sft_cache_n; i++) {
+            size_t off = (size_t)i * (size_t)seq_len;
+            sft_cache_ok[i] = bmt_sft_build_example(tok, &sft_ds.items[i], seq_len,
+                                                   sft_cache_in + off, sft_cache_tgt + off,
+                                                   sft_cache_attn + off, sft_cache_loss + off) == 0;
+            cached += sft_cache_ok[i];
+        }
+        fprintf(stderr, "[sft] cached %d/%d examples\n", cached, sft_cache_n);
+    }
+
     if (!tokens || n_tok < 2) {
         free(tokens);
         n_tok = 4096;
@@ -328,12 +358,15 @@ int main(int argc, char** argv) {
         if (sft_data) {
             for (int b = 0; b < batch_size; b++) {
                 int ei = sft_train_idx[(pos + b) % sft_n_train];
-                if (bmt_sft_build_example(tok, &sft_ds.items[ei], seq_len,
-                                          inputs + b * seq_len, targets + b * seq_len,
-                                          sft_attn + b * seq_len, sft_lmask + b * seq_len) != 0) {
-                    fprintf(stderr, "failed to build SFT example %d\n", ei);
+                if (!sft_cache_ok[ei]) {
+                    fprintf(stderr, "invalid cached SFT example %d\n", ei);
                     return 1;
                 }
+                size_t off = (size_t)ei * (size_t)seq_len;
+                memcpy(inputs + b * seq_len, sft_cache_in + off, (size_t)seq_len * sizeof(int));
+                memcpy(targets + b * seq_len, sft_cache_tgt + off, (size_t)seq_len * sizeof(int));
+                memcpy(sft_attn + b * seq_len, sft_cache_attn + off, (size_t)seq_len);
+                memcpy(sft_lmask + b * seq_len, sft_cache_loss + off, (size_t)seq_len);
             }
             pos += batch_size;
         } else {
@@ -365,9 +398,10 @@ int main(int argc, char** argv) {
         int vn = 0;
         for (int i = 0; i < sft_n_val; i++) {
             int ei = sft_val_idx[i];
-            if (bmt_sft_build_example(tok, &sft_ds.items[ei], seq_len,
-                                      inputs, targets, sft_attn, sft_lmask) != 0) continue;
-            vsum += bm_train_eval_masked(trainer, inputs, targets, sft_attn, sft_lmask, 1, seq_len);
+            if (!sft_cache_ok[ei]) continue;
+            size_t off = (size_t)ei * (size_t)seq_len;
+            vsum += bm_train_eval_masked(trainer, sft_cache_in + off, sft_cache_tgt + off,
+                                         sft_cache_attn + off, sft_cache_loss + off, 1, seq_len);
             vn++;
         }
         if (vn > 0) sft_val_loss = (float)(vsum / vn);
@@ -591,6 +625,11 @@ int main(int argc, char** argv) {
     int rc = (check && ref_path && !parity_pass) ? 1 : 0;
     free(ref_losses);
     free(tokens);
+    free(sft_cache_in);
+    free(sft_cache_tgt);
+    free(sft_cache_attn);
+    free(sft_cache_loss);
+    free(sft_cache_ok);
     free(inputs);
     free(targets);
     free(step_ms);
